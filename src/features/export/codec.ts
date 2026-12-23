@@ -23,3 +23,16 @@ export async function openSaveDialog(format: ContainerFormat): Promise<FileSyste
     });
     return handle.createWritable();
 }
+
+export async function openOverlaySaveDialog(): Promise<FileSystemWritableFileStream> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const handle: FileSystemFileHandle = await (window as any).showSaveFilePicker({
+        suggestedName: `spellsplice-transparent-overlay-${Date.now()}.zip`,
+        types: [{
+            description: 'ZIP Archive',
+            accept: { 'application/zip': ['.zip'] },
+        }],
+    });
+
+    return handle.createWritable();
+}

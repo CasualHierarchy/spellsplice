@@ -165,6 +165,10 @@ export class Compositor {
         );
     }
 
+    getOverlayCanvas(): OffscreenCanvas {
+        return this.overlayCanvas;
+    }
+
     uploadBlackFrame(): void {
         const { gl } = this;
         gl.activeTexture(gl.TEXTURE0);
@@ -192,7 +196,8 @@ export class Compositor {
         time: number,
         eyeImg: HTMLImageElement | null,
         config: OverlayConfig,
-        onScoreboardReady: () => void = () => {},
+    onScoreboardReady: () => void = () => {},
+        uploadToWebGL = true,
     ): void {
         const { overlayCtx, overlayCanvas, gl } = this;
         const { drawW, drawH, offsetX, offsetY, outW, outH } = this;
@@ -205,8 +210,10 @@ export class Compositor {
 
         // HIDE_UI / SHOW_UI fades the whole overlay via the shader uniform, so no
         // renderer needs to know about it.
-        gl.useProgram(this.program);
-        gl.uniform1f(this.uOverlayAlpha, deriveUIVisibility(players, time, config.overlayStartHidden));
+        if (uploadToWebGL) {
+            gl.useProgram(this.program);
+            gl.uniform1f(this.uOverlayAlpha, deriveUIVisibility(players, time, config.overlayStartHidden));
+        }
 
         // Hands are synthesized first: annotations with `follow` pin themselves
         // above the rendered hand stack.
@@ -302,9 +309,11 @@ export class Compositor {
             drawLayer[layer.id]?.();
         }
 
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.overlayTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, overlayCanvas);
+        if (uploadToWebGL) {
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, this.overlayTex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, overlayCanvas);
+        }
     }
 
     draw(): void {

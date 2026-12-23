@@ -19,7 +19,14 @@ interface CacheEntry {
     lastLeft: LivePlayerInfo | null;
     lastRight: LivePlayerInfo | null;
 }
-
+function samePlayerInfo(a: LivePlayerInfo, b: LivePlayerInfo): boolean {
+    return a.name === b.name &&
+        a.deckName === b.deckName &&
+        a.standing === b.standing &&
+        a.pronouns === b.pronouns &&
+        a.life === b.life &&
+        a.wins === b.wins;
+}
 // Keyed by scoreboard slot ('shared' | 'left' | 'right') so per-player mode
 // can decode/cache two independent scoreboards without clobbering each other.
 const cache = new Map<string, CacheEntry>();
@@ -49,12 +56,15 @@ export function getLiveScoreboardImage(
     // Fast path: inputs unchanged since last call (the common case on animation
     // frames) - reuse the decoded image without reparsing the SVG.
     if (
-        entry.lastSvg === svg &&
-        entry.lastMappings === mappings &&
-        entry.lastLeft === left &&
-        entry.lastRight === right
-    )
-        return entry.cachedImg;
+    entry.lastSvg === svg &&
+    entry.lastMappings === mappings &&
+    entry.lastLeft !== null &&
+    entry.lastRight !== null &&
+    samePlayerInfo(entry.lastLeft, left) &&
+    samePlayerInfo(entry.lastRight, right)
+) {
+    return entry.cachedImg;
+}
 
     entry.lastSvg = svg;
     entry.lastMappings = mappings;

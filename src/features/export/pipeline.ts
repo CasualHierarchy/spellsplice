@@ -21,10 +21,17 @@ import { pickCodec, openSaveDialog } from './codec';
 import { Encoder } from './encode';
 import { createMuxer } from './mux';
 import { Compositor } from './compose';
+import { Zip, ZipPassThrough } from 'fflate';
+export const createPngWorker = () => new Worker(
+    new URL('./pngEncode.worker.ts', import.meta.url),
+    { type: 'module' },
+);
 
 export interface ExportOptions {
     fps?: number;
     overlay: OverlayConfig;
+    startTime?: number;
+    endTime?: number;
 }
 
 export interface ExportProgress {
@@ -385,4 +392,281 @@ export async function exportVideo(
         compositor.dispose();
         try { await writableStream.abort(); } catch { /* ignore — already closed on success */ }
     }
+}
+
+export async function exportTransparentOverlay(
+    videoClips: Clip[],
+    audioClips: Clip[],
+    players: Player[],
+    onProgress: (p: ExportProgress) => void,
+    signal: AbortSignal,
+    options: ExportOptions,
+    writableStream: FileSystemWritableFileStream,
+): Promise<void> {
+    const { fps = 60, overlay, startTime = 0, endTime } = options;
+    const cardAnim = cardDisplayAnimSeconds(overlay.cardDisplay);
+
+    // Use the project timeline for the duration. Media files are not needed.
+    const clipEnds = [...videoClips, ...audioClips].map(c => c.time + c.duration);
+    const eventEnds = players.flatMap(p =>
+        p.track.events.map(e => e.time + ('duration' in e && typeof e.duration === 'number' ? e.duration : 0)),
+    );
+    const totalDuration = Math.max(0, ...clipEnds, ...eventEnds);
+
+    if (totalDuration <= 0) {
+        throw new Error('There is no timeline duration to export.');
+    }
+
+    const rangeStart = Math.max(0, Math.min(totalDuration, startTime));
+const rangeEnd = Math.min(totalDuration, endTime ?? totalDuration);
+
+if (!Number.isFinite(rangeStart) || !Number.isFinite(rangeEnd) || rangeEnd <= rangeStart) {
+    throw new Error('The export end time must be greater than the start time and within the project timeline.');
+}
+
+const totalFrames = Math.ceil((rangeEnd - rangeStart) * fps);
+    let framesEncoded = 0;
+    let exportStartTime = 0;
+
+    const emit = (phase: ExportProgress['phase'], message: string) => {
+        const elapsed = exportStartTime > 0
+            ? (performance.now() - exportStartTime) / 1000
+            : 0;
+        const rate = elapsed > 0 ? framesEncoded / elapsed : 0;
+        const eta = rate > 0 ? (totalFrames - framesEncoded) / rate : 0;
+        onProgress({ phase, currentFrame: framesEncoded, totalFrames, rate, eta, message });
+    };
+
+    const checkAborted = () => {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    };
+
+    emit('loading', 'Preparing transparent overlay…');
+    checkAborted();
+
+    const eyeImg = await loadImg('/assets/eye.svg').catch(() => null);
+
+    emit('loading', 'Loading card images…');
+    const { missing } = await preloadCardImages(
+        collectCardImageRequests(players),
+        (done, total) => emit('loading', `Loading card images… ${done}/${total}`),
+        signal,
+    );
+    checkAborted();
+
+    if (missing.length > 0) {
+        const names = [...new Set(missing.map(m =>
+            m.edition ? `${m.name} (${m.edition})` : m.name,
+        ))];
+        throw new Error(
+            `Could not load card art: ${names.slice(0, 5).join(', ')}. ` +
+            'Check the card names/printings and retry.',
+        );
+    }
+
+    const compositor = new Compositor(OUT_W, OUT_H);
+
+let writeQueue = Promise.resolve();
+let writeError: unknown = null;
+let zipError: Error | null = null;
+let streamClosed = false;
+
+const zip = new Zip((err, data) => {
+    if (err) {
+        zipError = new Error(String(err));
+        return;
+    }
+
+    writeQueue = writeQueue.then(async () => {
+        if (writeError !== null) return;
+
+        try {
+            await writableStream.write(data);
+        } catch (error) {
+            writeError = error;
+        }
+    });
+});
+
+const flushZipWrites = async () => {
+    await writeQueue;
+
+    if (zipError) throw zipError;
+
+    if (writeError !== null) {
+        throw writeError instanceof Error
+            ? writeError
+            : new Error(String(writeError));
+    }
+};
+
+    compositor.setLayout(OUT_W, OUT_H, 0, 0);
+
+    const preloadScoreboards = async (targetSec: number) => {
+        const states = players.map(p =>
+            derivePlayerState(p, p.track.events, targetSec),
+        );
+        const left = states[0] ? toPlayerInfo(states[0]) : null;
+        const right = states[1] ? toPlayerInfo(states[1]) : left;
+
+        if (!left || !right) return;
+
+        const sb = overlay.scoreboard;
+        const cfgs = sb.mode === 'shared'
+            ? ([['shared', sb.shared]] as const)
+            : ([['left', sb.left], ['right', sb.right]] as const);
+
+        await Promise.all(
+            cfgs
+                .filter(([, c]) => c.svg)
+                .map(([slot, c]) =>
+                    preloadScoreboardImage(slot, c.svg!, c.fieldMappings, left, right),
+                ),
+        );
+    };
+const tracks = players.map(p => p.track);
+let overlayValidUntil = -Infinity;
+
+    const overlayCanvas = compositor.getOverlayCanvas();
+let pngWorker: Worker | null = null;
+let workerDisabled = false;
+
+exportStartTime = performance.now();
+
+        try {
+        
+        for (let i = 0; i < totalFrames; i++) {
+            checkAborted();
+
+            const targetSec = rangeStart + i / fps;
+
+            const overlayChanged = targetSec >= overlayValidUntil;
+
+if (overlayChanged) {
+    await preloadScoreboards(targetSec);
+    compositor.updateOverlay(players, targetSec, eyeImg, overlay, undefined, false);
+
+    overlayValidUntil = getNextChangeTime(tracks, targetSec);
+
+    const anyAnimating = players.some(p =>
+        p.track.events.some(e => {
+            if (
+                e.type === 'ADD_TO_HAND' || e.type === 'REMOVE_FROM_HAND' ||
+                e.type === 'ANNOTATE_CARD' || e.type === 'UNANNOTATE_CARD' ||
+                e.type === 'HIDE_UI' || e.type === 'SHOW_UI' ||
+                e.type === 'RESET'
+            ) {
+                return e.time <= targetSec && e.time > targetSec - ANIM_DURATION;
+            }
+
+            if (e.type === 'DISPLAY_CARD' && e.duration != null) {
+                const end = e.time + e.duration;
+                return e.time <= targetSec && targetSec < end &&
+                    (targetSec - e.time < cardAnim || end - targetSec <= cardAnim);
+            }
+
+            return false;
+        }),
+    );
+
+    if (anyAnimating) {
+        overlayValidUntil = targetSec + 0.001;
+    } else {
+        for (const p of players) {
+            for (const e of p.track.events) {
+                if (e.type === 'DISPLAY_CARD' && e.duration != null) {
+                    const exitStart = e.time + e.duration - cardAnim;
+                    if (exitStart > targetSec && exitStart < overlayValidUntil) {
+                        overlayValidUntil = exitStart;
+                    }
+                }
+            }
+        }
+       }
+}
+
+            let png: Blob;
+
+if (!workerDisabled) {
+    try {
+        if (!pngWorker) {
+            pngWorker = createPngWorker();
+
+            
+        }
+
+        const bitmap = await createImageBitmap(overlayCanvas);
+
+        png = await new Promise<Blob>((resolve, reject) => {
+            const worker = pngWorker!;
+            worker.onerror = event => {
+    reject(new Error(event.message || 'PNG worker failed.'));
+};
+
+            worker.onmessage = (
+                event: MessageEvent<{ blob?: Blob; error?: string }>
+            ) => {
+                if (event.data.error) {
+                    reject(new Error(event.data.error));
+                } else if (event.data.blob?.size) {
+                    resolve(event.data.blob);
+                } else {
+                    reject(new Error('PNG worker returned no image.'));
+                }
+            };
+
+            worker.postMessage(bitmap, [bitmap]);
+        });
+    } catch (error) {
+        console.warn('[export] PNG worker failed; using native encoder.', error);
+
+        workerDisabled = true;
+        pngWorker?.terminate();
+        pngWorker = null;
+
+        png = await overlayCanvas.convertToBlob({ type: 'image/png' });
+    }
+} else {
+    png = await overlayCanvas.convertToBlob({ type: 'image/png' });
+}
+
+const filename = `frame_${String(i + 1).padStart(6, '0')}.png`;
+const zipEntry = new ZipPassThrough(filename);
+
+zip.add(zipEntry);
+zipEntry.push(new Uint8Array(await png.arrayBuffer()), true);
+
+await flushZipWrites();
+
+            framesEncoded++;
+            emit('frames', `Rendering transparent frame ${framesEncoded} / ${totalFrames}`);
+
+                
+        }
+        checkAborted();
+emit('loading', 'Finalizing ZIP archive…');
+
+zip.end();
+await flushZipWrites();
+
+checkAborted();
+
+await writableStream.close();
+streamClosed = true;
+
+        emit('frames', `Finished: ${totalFrames} transparent PNG frames`);
+        } finally {
+    pngWorker?.terminate();
+    pngWorker = null;
+
+    if (!streamClosed) {
+        try {
+            await writableStream.abort();
+        } catch {
+            // Ignore errors if the stream is already closed.
+        }
+    }
+
+    compositor.dispose();
+}
 }
