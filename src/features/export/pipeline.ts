@@ -22,6 +22,7 @@ import { Encoder } from './encode';
 import { createMuxer } from './mux';
 import { Compositor } from './compose';
 import { Zip, ZipPassThrough } from 'fflate';
+import { createOverlayZipValidator, frameName } from './overlayZip';
 export const createPngWorker = () => new Worker(
     new URL('./pngEncode.worker.ts', import.meta.url),
     { type: 'module' },
@@ -466,39 +467,17 @@ const totalFrames = Math.ceil((rangeEnd - rangeStart) * fps);
 
     const compositor = new Compositor(OUT_W, OUT_H);
 
-let writeQueue = Promise.resolve();
-let writeError: unknown = null;
-let zipError: Error | null = null;
-let streamClosed = false;
+    const validator = createOverlayZipValidator(totalFrames);
+    let writeQueue = Promise.resolve();
+    let streamClosed = false;
 
-const zip = new Zip((err, data) => {
-    if (err) {
-        zipError = new Error(String(err));
-        return;
-    }
-
-    writeQueue = writeQueue.then(async () => {
-        if (writeError !== null) return;
-
-        try {
+    const zip = new Zip((err, data, final) => {
+        writeQueue = writeQueue.then(async () => {
+            if (err) throw err;
+            validator.accept(data, final);
             await writableStream.write(data);
-        } catch (error) {
-            writeError = error;
-        }
+        });
     });
-});
-
-const flushZipWrites = async () => {
-    await writeQueue;
-
-    if (zipError) throw zipError;
-
-    if (writeError !== null) {
-        throw writeError instanceof Error
-            ? writeError
-            : new Error(String(writeError));
-    }
-};
 
     compositor.setLayout(OUT_W, OUT_H, 0, 0);
 
@@ -630,13 +609,10 @@ if (!workerDisabled) {
     png = await overlayCanvas.convertToBlob({ type: 'image/png' });
 }
 
-const filename = `frame_${String(i + 1).padStart(6, '0')}.png`;
-const zipEntry = new ZipPassThrough(filename);
-
-zip.add(zipEntry);
-zipEntry.push(new Uint8Array(await png.arrayBuffer()), true);
-
-await flushZipWrites();
+            const zipEntry = new ZipPassThrough(frameName(i));
+            zip.add(zipEntry);
+            zipEntry.push(new Uint8Array(await png.arrayBuffer()), true);
+            await writeQueue;
 
             framesEncoded++;
             emit('frames', `Rendering transparent frame ${framesEncoded} / ${totalFrames}`);
@@ -646,13 +622,13 @@ await flushZipWrites();
         checkAborted();
 emit('loading', 'Finalizing ZIP archive…');
 
-zip.end();
-await flushZipWrites();
+        zip.end();
+        await writeQueue;
+        validator.assertFinished();
+        checkAborted();
 
-checkAborted();
-
-await writableStream.close();
-streamClosed = true;
+        await writableStream.close();
+        streamClosed = true;
 
         emit('frames', `Finished: ${totalFrames} transparent PNG frames`);
         } finally {
